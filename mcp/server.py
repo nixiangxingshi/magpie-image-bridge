@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
-"""Standalone multi-agent stdio MCP server for Magpie image routing groups.
+"""Standalone multi-agent stdio MCP server for Magpie image & video routing groups.
 
-Features:
-- Pure Python standard library (zero pip installs required).
-- UTF-8 binary stdin/stdout handling (prevents Windows cp936 surrogate errors).
-- Explicit User-Agent header (prevents Cloudflare Error 1010).
-- Reads endpoint/key from env vars (MAGPIE_BASE_URL / MAGPIE_API_KEY) or falls
-  back to `~/.config/magpie/providers.json` (MAGPIE_PROVIDER_ID, default `nas`).
+Pure Python standard library (zero pip installs).
+- UTF-8 binary stdin/stdout I/O (avoids Windows cp936 surrogate errors).
+- Explicit User-Agent header (avoids Cloudflare Error 1010).
+- Reads endpoint/key from MAGPIE_BASE_URL / MAGPIE_API_KEY env vars or falls back
+  to `~/.config/magpie/providers.json` (MAGPIE_PROVIDER_ID, default `nas`).
 - Smooth weighted round-robin (SWRR) persisted in `rotation-state.json`.
-- Same-group rotate retries on multi-member groups, optional parameter downgrade
-  on HTTP 400/422, and 180s temporary cooldown circuit breaker.
+- Same-group rotate retry, optional parameter downgrade on HTTP 400/422,
+  180s temporary cooldown, and full OpenAI Videos API MP4 auto-download.
 """
 
 from __future__ import annotations
 
 import base64
 import json
+import mimetypes
 import os
 import re
 import sys
@@ -30,12 +30,16 @@ from pathlib import Path
 from typing import Any
 
 SERVER_NAME = "magpie-image-bridge"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.1.0"
 TOOL_GENERATE = "generate_magpie_image"
 TOOL_LIST = "list_magpie_image_models"
+TOOL_VIDEO_GENERATE = "generate_magpie_video"
+TOOL_VIDEO_LIST = "list_magpie_video_models"
 TOOL_RESULT = "magpie_image_result"
 
 POLL_SECONDS = 25
+VIDEO_POLL_INTERVAL = 5
+VIDEO_MAX_WAIT = 600
 COOLDOWN_SECONDS = 180
 SAME_GROUP_EXTRA_RETRIES = 2
 MAX_N = 4
@@ -47,7 +51,7 @@ MODELS_FALLBACK = HERE / "models.example.json"
 ROTATION_STATE = Path(os.environ.get("MAGPIE_ROTATION_STATE") or (HERE / "rotation-state.json"))
 PROVIDERS_CONFIG = Path(os.environ.get("MAGPIE_PROVIDERS_CONFIG") or (Path.home() / ".config" / "magpie" / "providers.json"))
 
-executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="magpie-img")
+executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="magpie-media")
 pending_lock = threading.Lock()
 pending: dict[str, Future[dict[str, Any]]] = {}
 
@@ -62,15 +66,10 @@ def fail(message: str) -> RuntimeError:
 
 def load_models_config() -> dict[str, Any]:
     path = MODELS_CONFIG if MODELS_CONFIG.exists() else MODELS_FALLBACK
-    try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-        if not isinstance(data, dict) or not isinstance(data.get("presets"), list):
-            raise fail(f"Invalid models config at {path}")
-        return data
-    except OSError as exc:
-        raise fail(f"Cannot read models config {path}: {exc}") from exc
-    except json.JSONDecodeError as exc:
-        raise fail(f"Models config is not valid JSON ({path}): {exc}") from exc
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict) or not isinstance(data.get("presets"), list):
+        raise fail(f"Invalid models config at {path}")
+    return data
 
 
 def resolve_endpoint() -> tuple[str, str]:
@@ -81,8 +80,7 @@ def resolve_endpoint() -> tuple[str, str]:
     provider_id = os.environ.get("MAGPIE_PROVIDER_ID", "nas").strip()
     try:
         state = json.loads(PROVIDERS_CONFIG.read_text(encoding="utf-8-sig"))
-        providers = state.get("providers", [])
-        row = next((p for p in providers if p.get("id") == provider_id), None)
+        row = next((p for p in state.get("providers", []) if p.get("id") == provider_id), None)
         if row:
             base = str(row.get("responses") or row.get("chat") or "").rstrip("/")
             key = str(row.get("key") or env_key)
@@ -142,21 +140,21 @@ class MagpieHttpError(RuntimeError):
         self.detail = detail
 
 
-def request_json(url: str, key: str, body: dict[str, Any], timeout: int = REQUEST_TIMEOUT_SECONDS) -> dict[str, Any]:
-    headers = {
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "User-Agent": f"{SERVER_NAME}/{SERVER_VERSION}",
-    }
+def request_json(url: str, key: str, body: dict[str, Any] | None = None, method: str | None = None, timeout: int = REQUEST_TIMEOUT_SECONDS) -> dict[str, Any]:
+    headers = {"Accept": "application/json", "User-Agent": f"{SERVER_NAME}/{SERVER_VERSION}"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
-    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    data = None
+    http_method = method or ("POST" if body is not None else "GET")
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method=http_method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as response:
             payload = response.read(64 * 1024 * 1024 + 1)
             if len(payload) > 64 * 1024 * 1024:
-                raise fail("Image response exceeded 64 MB limit.")
+                raise fail("JSON response exceeded 64 MB limit.")
             parsed = json.loads(payload.decode("utf-8"))
             if not isinstance(parsed, dict):
                 raise fail("Gateway returned a non-object JSON response.")
@@ -170,39 +168,32 @@ def request_json(url: str, key: str, body: dict[str, Any], timeout: int = REQUES
     except urllib.error.URLError as exc:
         raise fail(f"Network error reaching Magpie gateway: {exc.reason}") from exc
     except TimeoutError as exc:
-        raise fail(f"Magpie image request timed out after {timeout}s.") from exc
-    except json.JSONDecodeError as exc:
-        raise fail(f"Magpie gateway did not return valid JSON: {exc}") from exc
+        raise fail(f"Magpie request timed out after {timeout}s.") from exc
 
 
-def all_choices(cfg: dict[str, Any]) -> list[str]:
-    preset_ids = [str(p["id"]) for p in cfg.get("presets", []) if isinstance(p, dict) and p.get("id")]
-    extras: list[str] = []
-    for p in cfg.get("presets", []):
-        if isinstance(p, dict):
-            for t in p.get("targets", []):
-                if isinstance(t, str) and t:
-                    extras.append(t)
-    for g in cfg.get("extra_groups", []):
-        if isinstance(g, str) and g:
-            extras.append(g)
-        elif isinstance(g, dict) and g.get("id"):
-            extras.append(str(g["id"]))
-    dedup_extras = sorted(set(extras) - set(preset_ids), key=str.casefold)
-    return preset_ids + dedup_extras
+def download_binary(url: str, key: str, timeout: int = 300) -> bytes:
+    headers = {"User-Agent": f"{SERVER_NAME}/{SERVER_VERSION}"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        payload = response.read(512 * 1024 * 1024 + 1)
+        if len(payload) > 512 * 1024 * 1024:
+            raise fail("Downloaded video exceeded 512 MB limit.")
+        return payload
+
+
+def _choices_for(presets: list[Any], extra_groups: list[Any]) -> list[str]:
+    preset_ids = [str(p["id"]) for p in presets if isinstance(p, dict) and p.get("id")]
+    extras = [str(t) for p in presets if isinstance(p, dict) for t in p.get("targets", []) if isinstance(t, str) and t]
+    extras += [str(g["id"] if isinstance(g, dict) else g) for g in extra_groups if g]
+    return preset_ids + sorted(set(extras) - set(preset_ids), key=str.casefold)
 
 
 def build_smooth_schedule(targets: list[str], target_weights: dict[str, Any] | None) -> list[str]:
     if not targets:
         return []
-    weights: dict[str, int] = {}
-    for t in targets:
-        raw_w = (target_weights or {}).get(t, 1)
-        try:
-            w = max(1, int(raw_w))
-        except (TypeError, ValueError):
-            w = 1
-        weights[t] = w
+    weights = {t: max(1, int((target_weights or {}).get(t, 1))) for t in targets}
     total = sum(weights.values())
     current = {t: 0 for t in targets}
     schedule: list[str] = []
@@ -215,82 +206,72 @@ def build_smooth_schedule(targets: list[str], target_weights: dict[str, Any] | N
     return schedule
 
 
-def _load_rotation_state() -> dict[str, int]:
-    try:
-        data = json.loads(ROTATION_STATE.read_text(encoding="utf-8-sig"))
-        if isinstance(data, dict):
-            return {str(k): int(v) for k, v in data.items() if isinstance(v, (int, float))}
-    except (OSError, json.JSONDecodeError, ValueError):
-        pass
-    return {}
-
-
-def _save_rotation_state(state: dict[str, int]) -> None:
-    try:
-        ROTATION_STATE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = ROTATION_STATE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(ROTATION_STATE)
-    except OSError:
-        pass
-
-
-def pick_target_order(preset_id: str, targets: list[str], target_weights: dict[str, Any] | None) -> tuple[list[str], str]:
+def pick_target_order(preset_key: str, targets: list[str], target_weights: dict[str, Any] | None) -> tuple[list[str], str]:
     if len(targets) <= 1:
         return list(targets), ""
     schedule = build_smooth_schedule(targets, target_weights)
     with rotation_lock:
-        state = _load_rotation_state()
-        cursor = state.get(preset_id, 0)
+        try:
+            state = json.loads(ROTATION_STATE.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError):
+            state = {}
+        cursor = int(state.get(preset_key, 0))
         idx = cursor % len(schedule)
-        state[preset_id] = cursor + 1
-        _save_rotation_state(state)
+        state[preset_key] = cursor + 1
+        try:
+            ROTATION_STATE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = ROTATION_STATE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(ROTATION_STATE)
+        except OSError:
+            pass
     primary = schedule[idx]
-    ordered = [primary] + [t for t in targets if t != primary]
-    return ordered, f"rotation cursor {idx + 1}/{len(schedule)} -> start with {primary}"
+    return [primary] + [t for t in targets if t != primary], f"rotation cursor {idx + 1}/{len(schedule)} -> start with {primary}"
 
 
-def resolve_targets(model: str, cfg: dict[str, Any]) -> tuple[str, list[str], dict[str, Any] | None]:
-    for p in cfg.get("presets", []):
+def resolve_targets(model: str, presets: list[Any], extra_groups: list[Any], group_prefix: str, list_name: str) -> tuple[str, list[str], dict[str, Any] | None]:
+    for p in presets:
         if isinstance(p, dict) and p.get("id") == model:
             targets = [str(t) for t in p.get("targets", []) if isinstance(t, str) and t]
             if not targets:
                 raise fail(f"Preset `{model}` has no target groups configured.")
             weights = p.get("target_weights") if isinstance(p.get("target_weights"), dict) else None
             return str(p.get("label") or model), list(dict.fromkeys(targets)), weights
-    if model.startswith("group/image-"):
+    if model.startswith(group_prefix):
         return model, [model], None
-    raise fail(f"Unknown model `{model}`. Call {TOOL_LIST} to inspect available presets and route groups.")
+    raise fail(f"Unknown model `{model}`. Call {list_name} to inspect available presets.")
+
+
+def _encode_image_ref(ref: str) -> str:
+    s = ref.strip()
+    if s.startswith(("http://", "https://", "data:")):
+        return s
+    p = Path(s).expanduser()
+    if not p.is_file():
+        raise fail(f"Image file not found: {s}")
+    mime, _ = mimetypes.guess_type(str(p))
+    return f"data:{mime or 'image/png'};base64,{base64.b64encode(p.read_bytes()).decode('ascii')}"
 
 
 def tool_schemas(cfg: dict[str, Any]) -> list[dict[str, Any]]:
-    enum = all_choices(cfg)
-    default_model = str(cfg.get("default") or (enum[0] if enum else "gpt-image-2.6"))
-    preset_summary = "; ".join(
-        f"{p['id']} ({p.get('label', p['id'])})"
-        for p in cfg.get("presets", [])
-        if isinstance(p, dict) and p.get("id")
-    )
-    return [
+    img_presets = cfg.get("presets", [])
+    img_extras = cfg.get("extra_groups", [])
+    img_enum = _choices_for(img_presets, img_extras)
+    vid_presets = cfg.get("video_presets", [])
+    vid_extras = cfg.get("video_extra_groups", [])
+    vid_enum = _choices_for(vid_presets, vid_extras)
+
+    tools: list[dict[str, Any]] = [
         {
             "name": TOOL_GENERATE,
             "title": "Generate image via Magpie",
-            "description": (
-                "Generate an image through Magpie image routing groups with smooth weighted "
-                "round-robin, same-group retry, optional-parameter downgrade, and automatic failover. "
-                f"Presets: {preset_summary}."
-            ),
+            "description": "Generate an image through Magpie image routing groups with SWRR, same-group retry, optional-parameter downgrade, and failover.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "prompt": {"type": "string", "description": "What to draw."},
-                    "model": {
-                        "type": "string",
-                        "title": "Magpie image preset or route group",
-                        "enum": enum,
-                        "default": default_model,
-                    },
-                    "size": {"type": "string", "description": "Image dimensions or aspect ratio, e.g. 1024x1024 or 16:9."},
+                    "model": {"type": "string", "enum": img_enum, "default": str(cfg.get("default") or (img_enum[0] if img_enum else "gpt-image-2.6"))},
+                    "size": {"type": "string", "description": "Image dimensions or aspect ratio."},
                     "n": {"type": "integer", "minimum": 1, "maximum": MAX_N, "default": 1},
                     "quality": {"type": "string", "description": "Optional quality (auto-dropped on 400/422 retry)."},
                     "background": {"type": "string", "description": "Optional background (auto-dropped on 400/422 retry)."},
@@ -302,249 +283,254 @@ def tool_schemas(cfg: dict[str, Any]) -> list[dict[str, Any]]:
         {
             "name": TOOL_LIST,
             "title": "List Magpie image presets and groups",
-            "description": "List curated presets, weighted round-robin shares, extra route groups, and active cooldowns.",
+            "description": "List curated image presets, weighted round-robin shares, extra groups, and active cooldowns.",
             "inputSchema": {"type": "object", "properties": {}},
         },
-        {
-            "name": TOOL_RESULT,
-            "title": "Wait for Magpie image job",
-            "description": "Wait for an image generation started by generate_magpie_image. Reuse the returned id.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {"id": {"type": "string", "description": "The job id returned by generate_magpie_image."}},
-                "required": ["id"],
-            },
-        },
     ]
+    if vid_presets or vid_extras:
+        tools.extend([
+            {
+                "name": TOOL_VIDEO_GENERATE,
+                "title": "Generate video via Magpie",
+                "description": "Generate a short video (1-15s) through Magpie video routing groups using the OpenAI Videos API with SWRR, failover, and MP4 download.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "prompt": {"type": "string", "description": "Subject, motion, and camera description."},
+                        "model": {"type": "string", "enum": vid_enum, "default": str(cfg.get("video_default") or (vid_enum[0] if vid_enum else "seedance-2.5"))},
+                        "seconds": {"type": "integer", "minimum": 1, "maximum": 15},
+                        "size": {"type": "string", "description": "Aspect ratio (16:9, 9:16, 1:1) or WIDTHxHEIGHT."},
+                        "image": {"type": "string", "description": "Optional first frame URL, data URL, or local file path."},
+                        "last_frame": {"type": "string", "description": "Optional last frame URL, data URL, or local file path."},
+                        "reference_images": {"type": "array", "items": {"type": "string"}},
+                        "path": {"type": "string", "description": "Optional output .mp4 file or directory."},
+                    },
+                    "required": ["prompt"],
+                },
+            },
+            {
+                "name": TOOL_VIDEO_LIST,
+                "title": "List Magpie video presets and groups",
+                "description": "List curated video presets, weighted round-robin shares, and active cooldowns.",
+                "inputSchema": {"type": "object", "properties": {}},
+            },
+        ])
+    tools.append({
+        "name": TOOL_RESULT,
+        "title": "Wait for Magpie image or video job",
+        "description": "Wait for an image or video generation started by generate_magpie_image or generate_magpie_video.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string", "description": "Job id returned by generate_magpie_image or generate_magpie_video."}},
+            "required": ["id"],
+        },
+    })
+    return tools
 
 
-def list_result(cfg: dict[str, Any]) -> dict[str, Any]:
-    lines: list[str] = [f"Default preset: {cfg.get('default', '')}", ""]
-
-    def _fmt(p: dict[str, Any]) -> str:
-        tlist = ", ".join(p.get("targets", []))
-        tw = p.get("target_weights")
-        wstr = f" | weights: {', '.join(f'{k}={v}' for k, v in tw.items())}" if isinstance(tw, dict) and tw else ""
-        return f"- {p['id']} — {p.get('label', '')}: {p.get('description', '')} | targets: {tlist}{wstr}"
-
-    primaries = [p for p in cfg.get("presets", []) if isinstance(p, dict) and p.get("tier") == "primary"]
-    secondaries = [p for p in cfg.get("presets", []) if isinstance(p, dict) and p.get("tier") != "primary"]
-    lines.append(f"Primary presets (Top {len(primaries)}):")
-    lines.extend(_fmt(p) for p in primaries)
-    if secondaries:
+def _format_list(title: str, default_id: str, presets: list[Any], extra_groups: list[Any]) -> str:
+    lines = [f"{title} — Default preset: {default_id}", ""]
+    for p in presets:
+        if isinstance(p, dict) and p.get("id"):
+            tw = p.get("target_weights")
+            wstr = f" | weights: {', '.join(f'{k}={v}' for k, v in tw.items())}" if isinstance(tw, dict) and tw else ""
+            lines.append(f"- {p['id']} [{p.get('tier','secondary')}] — {p.get('label','')}: {p.get('description','')} | targets: {', '.join(p.get('targets',[]))}{wstr}")
+    if extra_groups:
         lines.append("")
-        lines.append(f"Additional presets ({len(secondaries)}):")
-        lines.extend(_fmt(p) for p in secondaries)
-    extras = cfg.get("extra_groups", [])
-    if extras:
-        lines.append("")
-        lines.append(f"Extra Magpie image route groups ({len(extras)}):")
-        lines.extend(f"- {g}" for g in extras if isinstance(g, str))
-    active_cd = []
-    for target in list(cooldowns.keys()):
-        info = get_active_cooldown(target)
-        if info:
-            rem, err = info
-            active_cd.append(f"- {target} ({int(rem)}s left): {err}")
+        lines.append("Extra route groups: " + ", ".join(str(g) for g in extra_groups))
+    active = [f"- {t} ({int(info[0])}s left): {info[1]}" for t in list(cooldowns.keys()) if (info := get_active_cooldown(t))]
     lines.append("")
-    lines.append("Active cooldowns: none" if not active_cd else "Active cooldowns:\n" + "\n".join(active_cd))
-    return {"content": [{"type": "text", "text": "\n".join(lines)}]}
+    lines.append("Active cooldowns: none" if not active else "Active cooldowns:\n" + "\n".join(active))
+    return "\n".join(lines)
 
 
-def mime_ext(mime: str) -> str:
-    return {
-        "image/png": ".png",
-        "image/jpeg": ".jpg",
-        "image/webp": ".webp",
-        "image/gif": ".gif",
-    }.get(mime.split(";", 1)[0].strip().lower(), ".png")
-
-
-def safe_stem(prompt: str) -> str:
-    stem = re.sub(r"[^\w-]+", "-", prompt[:60], flags=re.UNICODE).strip("-_")
-    return stem[:48] or "magpie-image"
-
-
-def save_image(raw: bytes, mime: str, path_arg: str | None, index: int, count: int, prompt: str) -> Path:
-    ext = mime_ext(mime)
+def save_binary(raw: bytes, ext: str, default_dir: str, path_arg: str | None, index: int, count: int, prompt: str) -> Path:
+    stem = re.sub(r"[^\w-]+", "-", prompt[:60], flags=re.UNICODE).strip("-_")[:48] or "magpie-media"
     if path_arg:
-        requested = Path(path_arg).expanduser()
-        if not requested.is_absolute():
-            requested = Path.cwd() / requested
-        if (requested.exists() and requested.is_dir()) or path_arg.endswith(("/", "\\")):
-            folder, name = requested, safe_stem(prompt)
-        elif requested.suffix:
-            folder, name, ext = requested.parent, requested.stem, requested.suffix
+        req = Path(path_arg).expanduser()
+        if not req.is_absolute():
+            req = Path.cwd() / req
+        if (req.exists() and req.is_dir()) or path_arg.endswith(("/", "\\")):
+            folder, name = req, stem
+        elif req.suffix:
+            folder, name, ext = req.parent, req.stem, req.suffix
         else:
-            folder, name = requested, safe_stem(prompt)
+            folder, name = req, stem
     else:
-        folder, name = Path.cwd() / "generated-images", safe_stem(prompt)
+        folder, name = Path.cwd() / default_dir, stem
     folder.mkdir(parents=True, exist_ok=True)
     if count > 1:
         name += f"-{index + 1}"
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    candidate = folder / f"{name}-{stamp}{ext}"
-    suffix = 2
-    while candidate.exists():
-        candidate = folder / f"{name}-{stamp}-{suffix}{ext}"
-        suffix += 1
-    with candidate.open("xb") as f:
+    cand = folder / f"{name}-{stamp}{ext}"
+    n = 2
+    while cand.exists():
+        cand = folder / f"{name}-{stamp}-{n}{ext}"
+        n += 1
+    with cand.open("xb") as f:
         f.write(raw)
-    return candidate.resolve()
+    return cand.resolve()
 
 
-def _try_target(
-    base: str,
-    key: str,
-    target: str,
-    base_body: dict[str, Any],
-    extra_retries: int = SAME_GROUP_EXTRA_RETRIES,
-) -> tuple[dict[str, Any], list[str]]:
-    notes: list[str] = []
-    current_body = dict(base_body, model=target)
-    dropped_optional = False
-    max_attempts = 1 + max(0, extra_retries)
-    last_exc: Exception | None = None
-
-    for attempt in range(1, max_attempts + 1):
-        try:
-            resp = request_json(base + "/images/generations", key, current_body)
-            if not (resp.get("data") or []):
-                raise fail("Magpie image API returned empty `data`.")
-            if attempt > 1:
-                notes.append(f"{target}: succeeded on attempt {attempt}/{max_attempts}")
-            return resp, notes
-        except MagpieHttpError as exc:
-            last_exc = exc
-            if exc.status in (400, 422) and not dropped_optional and any(k in current_body for k in ("quality", "background")):
-                dropped = [k for k in ("quality", "background") if k in current_body]
-                current_body = {k: v for k, v in current_body.items() if k not in ("quality", "background")}
-                dropped_optional = True
-                notes.append(f"{target}: retried without {','.join(dropped)} after HTTP {exc.status}")
-                try:
-                    resp = request_json(base + "/images/generations", key, current_body)
-                    if not (resp.get("data") or []):
-                        raise fail("Empty `data` after parameter downgrade.")
-                    return resp, notes
-                except MagpieHttpError as exc2:
-                    last_exc = exc2
-            notes.append(f"{target}: attempt {attempt}/{max_attempts} failed -> {last_exc}")
-            if attempt >= max_attempts:
-                raise last_exc
-        except Exception as exc:
-            notes.append(f"{target}: attempt {attempt}/{max_attempts} failed -> {exc}")
-            raise
-    assert last_exc is not None
-    raise last_exc
-
-
-def generate(args: dict[str, Any]) -> dict[str, Any]:
+def generate_image(args: dict[str, Any]) -> dict[str, Any]:
     prompt = args.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         raise fail("`prompt` must be a non-empty string.")
     cfg = load_models_config()
     model = str(args.get("model") or cfg.get("default") or "gpt-image-2.6")
-    label, targets, target_weights = resolve_targets(model, cfg)
-    single_groups = {str(x) for x in cfg.get("single_member_groups", []) if isinstance(x, str)}
+    label, targets, weights = resolve_targets(model, cfg.get("presets", []), cfg.get("extra_groups", []), "group/image-", TOOL_LIST)
+    single_groups = {str(x) for x in cfg.get("single_member_groups", [])}
     base, key = resolve_endpoint()
-
-    base_body: dict[str, Any] = {
-        "prompt": prompt,
-        "n": max(1, min(MAX_N, int(args.get("n", 1)))),
-    }
-    for field in ("size", "quality", "background"):
-        val = args.get(field)
-        if isinstance(val, str) and val.strip():
-            base_body[field] = val.strip()
-
-    rotated, rot_note = pick_target_order(model, targets, target_weights)
+    base_body: dict[str, Any] = {"prompt": prompt, "n": max(1, min(MAX_N, int(args.get("n", 1))))}
+    for f in ("size", "quality", "background"):
+        if isinstance(args.get(f), str) and args[f].strip():
+            base_body[f] = args[f].strip()
+    rotated, rot_note = pick_target_order(f"img:{model}", targets, weights)
     healthy = [t for t in rotated if get_active_cooldown(t) is None]
-    cooling = [t for t in rotated if t not in healthy]
     ordered = healthy if healthy else list(rotated)
-    attempts = [rot_note] if rot_note else []
-    if healthy and cooling:
-        attempts.extend(f"skipped {t} (cooldown)" for t in cooling)
-
-    succeeded_target = ""
-    result: dict[str, Any] | None = None
+    notes = [rot_note] if rot_note else []
     for target in ordered:
-        extra_retries = 0 if target in single_groups else SAME_GROUP_EXTRA_RETRIES
-        try:
-            resp, retry_notes = _try_target(base, key, target, base_body, extra_retries=extra_retries)
-            attempts.extend(retry_notes)
-            clear_cooldown(target)
-            succeeded_target = target
-            result = resp
-            break
-        except Exception as exc:
-            set_cooldown(target, str(exc))
-            attempts.append(f"{target}: EXHAUSTED -> {exc}")
+        max_attempts = 1 if target in single_groups else (1 + SAME_GROUP_EXTRA_RETRIES)
+        body = dict(base_body, model=target)
+        dropped = False
+        for attempt in range(1, max_attempts + 1):
+            try:
+                resp = request_json(base + "/images/generations", key, body)
+                rows = resp.get("data") or []
+                if not rows:
+                    raise fail("Empty `data` in image response.")
+                clear_cooldown(target)
+                out, paths = [], []
+                for i, row in enumerate(rows[:MAX_N]):
+                    if isinstance(row, dict) and row.get("b64_json"):
+                        ext = {"jpg": ".jpg", "jpeg": ".jpg", "webp": ".webp"}.get(str(resp.get("output_format") or "png").lower(), ".png")
+                        mime = {".jpg": "image/jpeg", ".webp": "image/webp"}.get(ext, "image/png")
+                        paths.append(str(save_binary(base64.b64decode(row["b64_json"]), ext, "generated-images", args.get("path"), i, len(rows), prompt)))
+                        out.append({"type": "image", "data": row["b64_json"], "mimeType": mime})
+                    elif isinstance(row, dict) and row.get("url"):
+                        out.append({"type": "text", "text": f"Image URL: {row['url']}"})
+                summary = [f"Generated image via Magpie.", f"Requested: {model} ({label})", f"Succeeded group: {target}", f"Returned model: {resp.get('model') or target}"]
+                if notes:
+                    summary.append("Notes / Fallback:")
+                    summary.extend(f"- {n}" for n in notes)
+                if paths:
+                    summary.append("Saved file(s):")
+                    summary.extend(paths)
+                out.insert(0, {"type": "text", "text": "\n".join(summary)})
+                return {"content": out}
+            except MagpieHttpError as exc:
+                if exc.status in (400, 422) and not dropped and any(k in body for k in ("quality", "background")):
+                    dropped = True
+                    body = {k: v for k, v in body.items() if k not in ("quality", "background")}
+                    notes.append(f"{target}: dropped optional params after HTTP {exc.status}")
+                    continue
+                notes.append(f"{target}: attempt {attempt}/{max_attempts} failed -> {exc}")
+                if attempt >= max_attempts:
+                    set_cooldown(target, str(exc))
+            except Exception as exc:
+                notes.append(f"{target}: attempt {attempt}/{max_attempts} failed -> {exc}")
+                if attempt >= max_attempts:
+                    set_cooldown(target, str(exc))
+    raise fail(f"All targets failed for image `{model}`:\n" + "\n".join(f"- {n}" for n in notes))
 
-    if result is None:
-        raise fail(f"All targets failed for `{model}` ({label}):\n" + "\n".join(f"- {a}" for a in attempts))
 
-    rows = result.get("data") or []
-    output: list[dict[str, Any]] = []
-    paths: list[str] = []
-    for i, row in enumerate(rows[:MAX_N]):
-        if not isinstance(row, dict):
-            continue
-        b64 = row.get("b64_json")
-        if isinstance(b64, str) and b64:
-            raw = base64.b64decode(b64)
-            mime = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp"}.get(
-                str(result.get("output_format") or "png").lower(), "image/png"
-            )
-            saved = save_image(raw, mime, args.get("path"), i, len(rows), prompt)
-            paths.append(str(saved))
-            output.append({"type": "image", "data": b64, "mimeType": mime})
-        elif isinstance(row.get("url"), str):
-            output.append({"type": "text", "text": f"Image URL: {row['url']}"})
-
-    summary = [
-        "Generated via Magpie.",
-        f"Requested: {model} ({label})",
-        f"Succeeded group: {succeeded_target}",
-        f"Returned model: {result.get('model') or succeeded_target}",
-    ]
-    if attempts:
-        summary.append("Notes / Fallback:")
-        summary.extend(f"- {a}" for a in attempts)
-    if paths:
-        summary.append("Saved file(s):")
-        summary.extend(paths)
-    output.insert(0, {"type": "text", "text": "\n".join(summary)})
-    return {"content": output}
+def generate_video(args: dict[str, Any]) -> dict[str, Any]:
+    prompt = args.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise fail("`prompt` must be a non-empty string.")
+    cfg = load_models_config()
+    model = str(args.get("model") or cfg.get("video_default") or "seedance-2.5")
+    label, targets, weights = resolve_targets(model, cfg.get("video_presets", []), cfg.get("video_extra_groups", []), "group/video-", TOOL_VIDEO_LIST)
+    single_groups = {str(x) for x in cfg.get("video_single_member_groups", [])}
+    base, key = resolve_endpoint()
+    base_body: dict[str, Any] = {"prompt": prompt}
+    if args.get("seconds") is not None:
+        base_body["seconds"] = max(1, min(15, int(args["seconds"])))
+    if isinstance(args.get("size"), str) and args["size"].strip():
+        base_body["size"] = args["size"].strip()
+    if isinstance(args.get("image"), str) and args["image"].strip():
+        base_body["input_reference"] = _encode_image_ref(args["image"])
+    if isinstance(args.get("last_frame"), str) and args["last_frame"].strip():
+        base_body["last_frame"] = _encode_image_ref(args["last_frame"])
+    if isinstance(args.get("reference_images"), list) and args["reference_images"]:
+        base_body["reference_images"] = [_encode_image_ref(str(x)) for x in args["reference_images"] if str(x).strip()]
+    rotated, rot_note = pick_target_order(f"vid:{model}", targets, weights)
+    healthy = [t for t in rotated if get_active_cooldown(t) is None]
+    ordered = healthy if healthy else list(rotated)
+    notes = [rot_note] if rot_note else []
+    for target in ordered:
+        max_attempts = 1 if target in single_groups else (1 + SAME_GROUP_EXTRA_RETRIES)
+        for attempt in range(1, max_attempts + 1):
+            try:
+                created = request_json(base + "/videos", key, dict(base_body, model=target), method="POST", timeout=120)
+                vid = created.get("id")
+                if not vid:
+                    raise fail(f"No task id returned: {created}")
+                cur = created
+                status = str(cur.get("status") or "").lower()
+                deadline = time.monotonic() + VIDEO_MAX_WAIT
+                while status not in ("completed", "succeeded", "done"):
+                    if status in ("failed", "error", "cancelled", "canceled"):
+                        raise fail(f"Video job {vid} failed: {cur.get('error') or cur.get('message') or status}")
+                    if time.monotonic() >= deadline:
+                        raise fail(f"Video job {vid} timed out (last status: {status}).")
+                    time.sleep(VIDEO_POLL_INTERVAL)
+                    cur = request_json(f"{base}/videos/{vid}", key, method="GET", timeout=60)
+                    status = str(cur.get("status") or "").lower()
+                data = download_binary(f"{base}/videos/{vid}/content", key)
+                saved = save_binary(data, ".mp4", "generated-videos", args.get("path"), 0, 1, prompt)
+                clear_cooldown(target)
+                summary = [
+                    "Generated video via Magpie.",
+                    f"Requested: {model} ({label})",
+                    f"Succeeded group: {target}",
+                    f"Returned model: {cur.get('model') or created.get('model') or target}",
+                    f"Video ID: {vid}",
+                    f"Size: {len(data) / (1024 * 1024):.2f} MB",
+                    f"Saved file:\n{saved}",
+                ]
+                return {"content": [{"type": "text", "text": "\n".join(summary)}]}
+            except Exception as exc:
+                notes.append(f"{target}: attempt {attempt}/{max_attempts} failed -> {exc}")
+                if attempt >= max_attempts:
+                    set_cooldown(target, str(exc))
+    raise fail(f"All targets failed for video `{model}`:\n" + "\n".join(f"- {n}" for n in notes))
 
 
 def tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
     try:
         if name == TOOL_LIST:
-            return list_result(load_models_config())
-        if name == TOOL_GENERATE:
-            job_id = uuid.uuid4().hex[:16]
-            future = executor.submit(generate, args)
+            cfg = load_models_config()
+            return {"content": [{"type": "text", "text": _format_list("Image", str(cfg.get("default", "")), cfg.get("presets", []), cfg.get("extra_groups", []))}]}
+        if name == TOOL_VIDEO_LIST:
+            cfg = load_models_config()
+            return {"content": [{"type": "text", "text": _format_list("Video", str(cfg.get("video_default", "")), cfg.get("video_presets", []), cfg.get("video_extra_groups", []))}]}
+        if name in (TOOL_GENERATE, TOOL_VIDEO_GENERATE):
+            kind = "video" if name == TOOL_VIDEO_GENERATE else "image"
+            fn = generate_video if name == TOOL_VIDEO_GENERATE else generate_image
+            jid = uuid.uuid4().hex[:16]
+            fut = executor.submit(fn, args)
             with pending_lock:
-                pending[job_id] = future
+                pending[jid] = fut
             try:
-                res = future.result(timeout=POLL_SECONDS)
+                res = fut.result(timeout=POLL_SECONDS)
             except FutureTimeoutError:
-                return {"content": [{"type": "text", "text": f"Still running. Call {TOOL_RESULT} with id `{job_id}`."}]}
+                return {"content": [{"type": "text", "text": f"{kind.capitalize()} generation is still running. Call {TOOL_RESULT} with id `{jid}` to wait."}]}
             with pending_lock:
-                pending.pop(job_id, None)
+                pending.pop(jid, None)
             return res
         if name == TOOL_RESULT:
-            job_id = str(args.get("id", ""))
+            jid = str(args.get("id", ""))
             with pending_lock:
-                future = pending.get(job_id)
-            if not future:
-                raise fail("No active image job matches that id.")
+                fut = pending.get(jid)
+            if not fut:
+                raise fail("No active media job matches that id.")
             try:
-                res = future.result(timeout=POLL_SECONDS)
+                res = fut.result(timeout=POLL_SECONDS)
             except FutureTimeoutError:
-                return {"content": [{"type": "text", "text": f"Still running. Call {TOOL_RESULT} again with id `{job_id}`."}]}
+                return {"content": [{"type": "text", "text": f"Still running. Call {TOOL_RESULT} again with id `{jid}`."}]}
             with pending_lock:
-                pending.pop(job_id, None)
+                pending.pop(jid, None)
             return res
         raise fail(f"Unknown tool: {name}")
     except Exception as exc:
@@ -566,17 +552,14 @@ def handle(message: dict[str, Any]) -> dict[str, Any] | None:
             "result": {
                 "protocolVersion": params.get("protocolVersion", "2024-11-05"),
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": SERVER_NAME, "title": "Magpie Image Bridge", "version": SERVER_VERSION},
-                "instructions": "Use generate_magpie_image instead of built-in image generators.",
+                "serverInfo": {"name": SERVER_NAME, "title": "Magpie Image & Video Bridge", "version": SERVER_VERSION},
+                "instructions": "Use generate_magpie_image and generate_magpie_video instead of built-in generators.",
             },
         }
     if method == "ping":
         return {"jsonrpc": "2.0", "id": ident, "result": {}}
     if method == "tools/list":
-        try:
-            return {"jsonrpc": "2.0", "id": ident, "result": {"tools": tool_schemas(load_models_config())}}
-        except Exception as exc:
-            return {"jsonrpc": "2.0", "id": ident, "error": {"code": -32000, "message": str(exc)}}
+        return {"jsonrpc": "2.0", "id": ident, "result": {"tools": tool_schemas(load_models_config())}}
     if method == "tools/call":
         params = message.get("params") or {}
         return {"jsonrpc": "2.0", "id": ident, "result": tool_call(str(params.get("name", "")), params.get("arguments") or {})}
@@ -584,22 +567,18 @@ def handle(message: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def main() -> None:
-    stdin_bin = sys.stdin.buffer
-    stdout_bin = sys.stdout.buffer
-    stderr_bin = sys.stderr.buffer
-    for raw_line in stdin_bin:
+    for raw_line in sys.stdin.buffer:
         line = raw_line.decode("utf-8", errors="replace").strip()
         if not line:
             continue
         try:
-            msg = json.loads(line)
-            resp = handle(msg if isinstance(msg, dict) else {})
+            resp = handle(json.loads(line))
             if resp is not None:
-                stdout_bin.write((json.dumps(resp, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
-                stdout_bin.flush()
+                sys.stdout.buffer.write((json.dumps(resp, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+                sys.stdout.buffer.flush()
         except Exception as exc:
-            stderr_bin.write(f"{SERVER_NAME}: {exc}\n".encode("utf-8", errors="replace"))
-            stderr_bin.flush()
+            sys.stderr.buffer.write(f"{SERVER_NAME}: {exc}\n".encode("utf-8", errors="replace"))
+            sys.stderr.buffer.flush()
 
 
 if __name__ == "__main__":

@@ -46,26 +46,6 @@
       ]
     },
     {
-      "id": "gpt-image-2",
-      "label": "GPT Image 2",
-      "tier": "secondary",
-      "description": "High-availability GPT Image 2 pool",
-      "targets": [
-        "group/image-gpt-image-2",
-        "group/image-gpt-image-2-5-flare"
-      ]
-    },
-    {
-      "id": "gemini-3-pro",
-      "label": "Gemini 3 Pro Image",
-      "tier": "secondary",
-      "description": "High-detail rendering with 3.1 Flash fallback",
-      "targets": [
-        "group/image-gemini-3-pro-image",
-        "group/image-gemini-3-1-flash-image"
-      ]
-    },
-    {
       "id": "qwen-image",
       "label": "Qwen Image 2.1 Turbo",
       "tier": "secondary",
@@ -78,5 +58,66 @@
   "extra_groups": [
     "group/image-minimax-image",
     "group/image-muse-image"
+  ],
+  "video_default": "seedance-2.5",
+  "video_single_member_groups": [],
+  "video_presets": [
+    {
+      "id": "seedance-2.5",
+      "label": "Seedance 2.5 / 2.0",
+      "tier": "primary",
+      "description": "Smooth motion and cinematography with Kling/H3 fallback",
+      "targets": [
+        "group/video-seedance",
+        "group/video-kling-v3",
+        "group/video-minimax-h3"
+      ],
+      "target_weights": {
+        "group/video-seedance": 3,
+        "group/video-kling-v3": 1,
+        "group/video-minimax-h3": 1
+      }
+    },
+    {
+      "id": "kling-v3",
+      "label": "Kling V3",
+      "tier": "primary",
+      "description": "Photorealistic camera motion across rotating providers",
+      "targets": [
+        "group/video-kling-v3",
+        "group/video-minimax-h3",
+        "group/video-seedance"
+      ],
+      "target_weights": {
+        "group/video-kling-v3": 3,
+        "group/video-minimax-h3": 1,
+        "group/video-seedance": 1
+      }
+    },
+    {
+      "id": "minimax-h3",
+      "label": "MiniMax H3",
+      "tier": "primary",
+      "description": "Multi-provider video pool with H3 Max / Hailuo fallback",
+      "targets": [
+        "group/video-minimax-h3",
+        "group/video-minimax-h3-max",
+        "group/video-minimax-hailuo-2-3"
+      ],
+      "target_weights": {
+        "group/video-minimax-h3": 3,
+        "group/video-minimax-h3-max": 1,
+        "group/video-minimax-hailuo-2-3": 1
+      }
+    },
+    {
+      "id": "grok-video",
+      "label": "Grok Imagine Video 1.5",
+      "tier": "secondary",
+      "description": "Creative stylized short videos",
+      "targets": [
+        "group/video-grok-imagine"
+      ]
+    }
   ]
 }

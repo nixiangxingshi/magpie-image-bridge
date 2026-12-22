@@ -1,7 +1,7 @@
 {
   "name": "magpie-image-bridge",
-  "version": "1.0.0",
-  "description": "Magpie image routing-group bridge: native Magpie tool plugin + standalone multi-agent stdio MCP server with smooth weighted round-robin, same-group retry, parameter downgrade, and popup model selection rules.",
+  "version": "1.1.0",
+  "description": "Magpie image & video routing-group bridge: native Magpie tool plugin + standalone multi-agent stdio MCP server with smooth weighted round-robin, same-group retry, parameter downgrade, MP4 auto-download, and popup model selection rules.",
   "type": "module",
   "main": "./index.mjs",
   "files": [
@@ -9,6 +9,7 @@
     "mcp/",
     "rules/",
     "README.md",
+    "README_EN.md",
     "LICENSE"
   ],
   "engines": {
@@ -27,6 +28,7 @@
     "opencode-plugin",
     "mcp",
     "image-generation",
+    "video-generation",
     "routing-group",
     "failover"
   ],
