@@ -1,0 +1,82 @@
+{
+  "default": "gpt-image-2.6",
+  "single_member_groups": [
+    "group/image-gpt-image-2-6"
+  ],
+  "presets": [
+    {
+      "id": "gpt-image-2.6",
+      "label": "GPT Image 2.6",
+      "tier": "primary",
+      "description": "Best overall quality and typography with weighted rotation failover",
+      "targets": [
+        "group/image-gpt-image-2-6",
+        "group/image-gpt-image-2-6-flare",
+        "group/image-gpt-image-2"
+      ],
+      "target_weights": {
+        "group/image-gpt-image-2-6": 3,
+        "group/image-gpt-image-2-6-flare": 2,
+        "group/image-gpt-image-2": 1
+      }
+    },
+    {
+      "id": "gemini-3.1-flash",
+      "label": "Gemini 3.1 Flash Image",
+      "tier": "primary",
+      "description": "Fast photorealistic generation with Pro/Lite fallback",
+      "targets": [
+        "group/image-gemini-3-1-flash-image",
+        "group/image-gemini-3-pro-image",
+        "group/image-gemini-3-1-flash-lite-image"
+      ],
+      "target_weights": {
+        "group/image-gemini-3-1-flash-image": 3,
+        "group/image-gemini-3-pro-image": 1,
+        "group/image-gemini-3-1-flash-lite-image": 1
+      }
+    },
+    {
+      "id": "grok-imagine",
+      "label": "Grok Imagine",
+      "tier": "primary",
+      "description": "Stylized creative images across rotating channels",
+      "targets": [
+        "group/image-grok-imagine-image"
+      ]
+    },
+    {
+      "id": "gpt-image-2",
+      "label": "GPT Image 2",
+      "tier": "secondary",
+      "description": "High-availability GPT Image 2 pool",
+      "targets": [
+        "group/image-gpt-image-2",
+        "group/image-gpt-image-2-5-flare"
+      ]
+    },
+    {
+      "id": "gemini-3-pro",
+      "label": "Gemini 3 Pro Image",
+      "tier": "secondary",
+      "description": "High-detail rendering with 3.1 Flash fallback",
+      "targets": [
+        "group/image-gemini-3-pro-image",
+        "group/image-gemini-3-1-flash-image"
+      ]
+    },
+    {
+      "id": "qwen-image",
+      "label": "Qwen Image 2.1 Turbo",
+      "tier": "secondary",
+      "description": "Strong CJK typography and poster layouts",
+      "targets": [
+        "group/image-qwen-image-2-1-turbo"
+      ]
+    }
+  ],
+  "extra_groups": [
+    "group/image-minimax-image",
+    "group/image-muse-image"
+  ]
+}

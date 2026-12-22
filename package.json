@@ -1,0 +1,37 @@
+{
+  "name": "magpie-image-bridge",
+  "version": "1.0.0",
+  "description": "Magpie image routing-group bridge: native Magpie tool plugin + standalone multi-agent stdio MCP server with smooth weighted round-robin, same-group retry, parameter downgrade, and popup model selection rules.",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "mcp/",
+    "rules/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nixiangxingshi/magpie-image-bridge.git"
+  },
+  "homepage": "https://github.com/nixiangxingshi/magpie-image-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/nixiangxingshi/magpie-image-bridge/issues"
+  },
+  "keywords": [
+    "magpie",
+    "opencode-plugin",
+    "mcp",
+    "image-generation",
+    "routing-group",
+    "failover"
+  ],
+  "license": "MIT",
+  "magpie": {
+    "compactInstalledRow": true
+  }
+}
